@@ -1,0 +1,341 @@
+---
+title: "Basic Seurat Workflow"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.width = 8, fig.height = 5)
+```
+
+# Setup
+
+```{r libraries}
+library(Seurat)
+library(dplyr)
+library(ggplot2)
+library(clustree)
+set.seed(42)
+```
+
+## Parameters
+
+```{r parameters}
+# One folder per sample, from Cell Ranger. The names become the sample labels.
+data_dirs <- c(
+  sample1 = "/projectnb/bf528/materials/single-cell-qc/hipp_rep1/outs/filtered_feature_bc_matrix/",
+  sample2 = "/projectnb/bf528/materials/single-cell-qc/hipp_rep2/outs/filtered_feature_bc_matrix/"
+)
+project <- "hippo"
+
+mito_pattern <- "^mt-"
+
+# QC cutoffs, applied to each sample
+min_genes   <- 200
+max_genes   <- 5000
+max_mito    <- 20
+
+# Downstream choices
+n_variable_genes <- 2000
+n_pcs            <- 30
+resolutions      <- c(0.2, 0.4, 0.6, 0.8, 1.0, 1.2)
+chosen_res       <- 0.6
+```
+
+# Load the data
+
+Each sample is loaded into its own Seurat object. They're kept in a named list
+so the same QC steps can be applied to each one.
+
+```{r load-samples}
+objs <- lapply(names(data_dirs), function(s) {
+  CreateSeuratObject(counts = Read10X(data.dir = data_dirs[[s]]), project = s)
+})
+names(objs) <- names(data_dirs)
+objs
+```
+
+```{r}
+# Load
+counts1 <- Read10X(data.dir = "/projectnb/bf528/materials/single-cell-qc/hipp_rep1/outs/filtered_feature_bc_matrix/")
+sample1 <- CreateSeuratObject(counts = counts1, project = "sample1")
+
+counts2 <- Read10X(data.dir = "/projectnb/bf528/materials/single-cell-qc/hipp_rep2/outs/filtered_feature_bc_matrix/")
+sample2 <- CreateSeuratObject(counts = counts2, project = "sample2")
+
+# Check what the pattern matches
+grep("^mt-", rownames(sample1), value = TRUE)
+
+# Percent mitochondrial
+sample1[["percent.mt"]] <- PercentageFeatureSet(sample1, pattern = "^mt-")
+sample2[["percent.mt"]] <- PercentageFeatureSet(sample2, pattern = "^mt-")
+
+# QC plots, one sample at a time
+VlnPlot(sample1, features = c("nFeature_RNA", "nCount_RNA", "percent.mt"), pt.size = 0, ncol = 3)
+VlnPlot(sample2, features = c("nFeature_RNA", "nCount_RNA", "percent.mt"), pt.size = 0, ncol = 3)
+
+FeatureScatter(sample1, feature1 = "nCount_RNA", feature2 = "nFeature_RNA")
+FeatureScatter(sample2, feature1 = "nCount_RNA", feature2 = "nFeature_RNA")
+
+sample1 <- subset(sample1, subset = nFeature_RNA >= 200 & nFeature_RNA <= 5000 & percent.mt <= 20)
+sample2 <- subset(sample2, subset = nFeature_RNA >= 200 & nFeature_RNA <= 5000 & percent.mt <= 20)
+
+# Merge
+obj <- merge(sample1, y = sample2, add.cell.ids = c("sample1", "sample2"))
+obj <- JoinLayers(obj)
+table(obj$orig.ident)
+
+```
+
+# Quality control (per sample)
+
+## Compute QC metrics
+
+Check what the pattern matches before using it.
+
+```{r check-patterns}
+grep(mito_pattern, rownames(objs[[1]]), value = TRUE)
+```
+
+```{r percent-mito}
+objs <- lapply(objs, function(o) {
+  o[["percent.mt"]] <- PercentageFeatureSet(o, pattern = mito_pattern)
+  o
+})
+```
+
+## Plot QC metrics
+
+```{r qc-violin, fig.width = 10}
+for (s in names(objs)) {
+  print(VlnPlot(objs[[s]], features = c("nFeature_RNA", "nCount_RNA", "percent.mt"),
+                pt.size = 0, ncol = 3) +
+        patchwork::plot_annotation(title = s))
+}
+```
+
+```{r qc-scatter-counts}
+for (s in names(objs)) {
+  print(FeatureScatter(objs[[s]], feature1 = "nCount_RNA", feature2 = "nFeature_RNA") +
+        ggtitle(s))
+}
+```
+
+```{r qc-scatter-mito}
+for (s in names(objs)) {
+  print(FeatureScatter(objs[[s]], feature1 = "nCount_RNA", feature2 = "percent.mt") +
+        ggtitle(s))
+}
+```
+
+## Filter
+
+Flag cells first, so you can see how many each criterion removes in each sample
+before filtering.
+
+```{r flag-cells}
+objs <- lapply(objs, function(o) {
+  o$fails_low_genes  <- o$nFeature_RNA < min_genes
+  o$fails_high_genes <- o$nFeature_RNA > max_genes
+  o$fails_mito       <- o$percent.mt   > max_mito
+  o
+})
+sapply(objs, function(o) {
+  colSums(o@meta.data[, c("fails_low_genes", "fails_high_genes", "fails_mito")])
+})
+```
+
+```{r filter}
+n_before <- sapply(objs, ncol)
+objs <- lapply(objs, function(o) {
+  subset(o, subset = nFeature_RNA >= min_genes &
+                     nFeature_RNA <= max_genes &
+                     percent.mt   <= max_mito)
+})
+rbind(before = n_before, after = sapply(objs, ncol))
+```
+
+# Merge the samples
+
+`add.cell.ids` adds the sample name to each barcode. Without it, the same
+barcode can appear in both samples.
+
+```{r merge}
+obj <- merge(objs[[1]], y = objs[-1], add.cell.ids = names(objs), project = project)
+table(obj$orig.ident)
+```
+
+`merge()` keeps each sample's counts in a separate layer. Join them so the rest
+of the workflow treats the samples as one dataset.
+
+```{r join-layers}
+obj <- JoinLayers(obj)
+Layers(obj)
+```
+
+# Normalize, select features, scale
+
+```{r normalize}
+obj <- NormalizeData(obj)
+```
+
+```{r variable-features}
+obj <- FindVariableFeatures(obj, nfeatures = n_variable_genes)
+head(VariableFeatures(obj), 10)
+```
+
+```{r variable-features-plot}
+LabelPoints(plot = VariableFeaturePlot(obj),
+            points = head(VariableFeatures(obj), 10), repel = TRUE)
+```
+
+Seurat requires scaled data before PCA.
+
+```{r scale}
+obj <- ScaleData(obj)
+```
+
+# Dimensionality reduction
+
+```{r pca}
+obj <- RunPCA(obj, npcs = 50, verbose = FALSE)
+```
+
+```{r elbow}
+ElbowPlot(obj, ndims = 50)
+```
+
+```{r pc-heatmap, fig.height = 8}
+DimHeatmap(obj, dims = 1:9, cells = 500, balanced = TRUE)
+```
+
+```{r pca-by-sample}
+DimPlot(obj, reduction = "pca", group.by = "orig.ident")
+```
+
+# Clustering
+
+```{r neighbors}
+obj <- FindNeighbors(obj, dims = 1:n_pcs)
+```
+
+```{r clusters}
+obj <- FindClusters(obj, resolution = resolutions)
+```
+
+```{r clustree, fig.height = 8}
+clustree(obj, prefix = "RNA_snn_res.")
+```
+
+`FindClusters()` sets identities to the last resolution it ran. Set them to the
+one you chose.
+
+```{r set-resolution}
+cluster_col <- paste0("RNA_snn_res.", chosen_res)
+Idents(obj) <- cluster_col
+table(Idents(obj))
+```
+
+# UMAP
+
+```{r umap}
+obj <- RunUMAP(obj, dims = 1:n_pcs)
+```
+
+```{r umap-clusters}
+DimPlot(obj, label = TRUE)
+```
+
+```{r umap-by-sample}
+DimPlot(obj, group.by = "orig.ident")
+```
+
+```{r clusters-by-sample}
+table(Idents(obj), obj$orig.ident)
+```
+
+```{r umap-qc, fig.width = 10}
+FeaturePlot(obj, features = c("nFeature_RNA", "percent.mt"), ncol = 2)
+```
+
+```{r qc-by-cluster, fig.width = 10}
+VlnPlot(obj, features = c("nFeature_RNA", "percent.mt"), pt.size = 0, ncol = 2)
+```
+
+# Markers
+
+```{r find-markers}
+markers <- FindAllMarkers(obj,
+                          min.pct = 0.25, logfc.threshold = 0.5)
+```
+
+```{r top-markers}
+top_markers <- markers |>
+  group_by(cluster) |>
+  slice_max(avg_log2FC, n = 5)
+top_markers
+```
+
+## Justification
+
+```{r}
+obj@meta.data$removed_authors <- obj@meta.data$nFeature_RNA > 200 & obj@meta.data$nFeature_RNA < 700
+obj@meta.data
+```
+
+
+```{r}
+
+FeaturePlot(obj, features = c("removed_authors"), ncol = 2, label=TRUE, order=TRUE)
+
+table(obj@meta.data$RNA_snn_res.0.6, obj@meta.data$removed_authors)
+
+VlnPlot(obj, features = c("nFeature_RNA", "percent.mt"), pt.size = 0, ncol = 2)
+
+VlnPlot(obj, features = c("nCount_RNA", "percent.mt"),
+        group.by = "removed_authors", pt.size = 0)
+
+
+```
+Clusters 6,8,12,15,19,26,29 lost a large amount of cells
+
+```{r}
+heavy <- c("6", "8", "12", "15", "19", "26", "29")
+
+top_markers <- markers |>
+  filter(cluster %in% heavy) |>
+  group_by(cluster) |>
+  slice_max(avg_log2FC, n = 5)
+top_markers
+
+```
+
+```{r}
+astro <- c("Aldoc", "Aqp4", "Gja1", "Slc1a3")
+neuro <- c("Sncb", "Snap25", "Syt1", "Crym")
+DotPlot(obj, features = c(astro, neuro)) + RotatedAxis()
+
+```
+```{r}
+
+FeaturePlot(obj, features = c("Aldoc"),
+            split.by = "removed_authors", order = TRUE)
+
+FeaturePlot(obj, features = c("Sncb"),
+            split.by = "removed_authors", order = TRUE)
+
+```
+In favor: The 700-gene minimum removes a clear erythrocyte population, identified by high expression of hemoglobin genes (Hba/Hbb). Those cells are contamination from blood and don’t belong in a hippocampal atlas. More generally, the filter removes low-depth cells, and a defense could be made that this suits the authors’ goal: a long-read isoform atlas depends on read depth per cell, so cells with few genes detected add little isoform information and could add noise.
+
+Against: The filter removes far more than blood. It removes about 14% of all cells, and the loss is concentrated: seven clusters lose half or more of their cells. Several of these clusters carry markers of real brain cell types, astrocytes (Aldoc, Apoe, Cst3) and neurons (Sncb, Arhgdig, Crym). The paper reports neither this loss nor any rationale for 700 specifically, and the isoform-depth argument is never tested. If removing blood was the aim, a targeted filter on hemoglobin expression or the erythrocyte cluster would have done it without the collateral loss, though a hemoglobin cutoff has to be set carefully, because ambient hemoglobin appears at low levels in other cells.
+
+Verdict: It depends on the goal. The filter is defensible for a study that prioritizes per-cell depth over complete cell counts, and harder to defend for any question about composition. Either way, the authors didn’t show what it removed or why, so readers can’t evaluate the choice from the paper alone.
+
+# Save
+
+
+```{r session-info}
+sessionInfo()
+```
